@@ -4,9 +4,14 @@ import sys
 import json
 import subprocess
 import re
+import stat
 import time
+from pathlib import Path
 
-CACHE_FILE = "/tmp/omarchy-hardware-static-cache.json"
+CACHE_DIR = "gladimdim.hardware.info"
+CACHE_FILE = "static.json"
+MAX_CACHE_BYTES = 256 * 1024
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 def read_file(path, default=""):
     try:
@@ -15,17 +20,92 @@ def read_file(path, default=""):
     except Exception:
         return default
 
-def get_static_hardware():
-    # Check cache first (valid for 1 day)
-    if os.path.exists(CACHE_FILE):
+def open_cache_dir():
+    cache_home = Path(os.environ.get("XDG_CACHE_HOME", ""))
+    if not cache_home.is_absolute():
+        cache_home = Path.home() / ".cache"
+    cache_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    base_fd = os.open(cache_home, DIR_FLAGS)
+    try:
+        base = os.fstat(base_fd)
+        if base.st_uid != os.getuid() or base.st_mode & 0o022:
+            raise OSError("Cache root is not owned by this user or is writable by others")
         try:
-            with open(CACHE_FILE, "r", encoding="utf-8") as f:
-                cached = json.load(f)
-                if time.time() - cached.get("_cache_time", 0) < 86400:
-                    return cached
-        except Exception:
+            os.mkdir(CACHE_DIR, mode=0o700, dir_fd=base_fd)
+        except FileExistsError:
             pass
+        cache_fd = os.open(CACHE_DIR, DIR_FLAGS, dir_fd=base_fd)
+    finally:
+        os.close(base_fd)
+    try:
+        info = os.fstat(cache_fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise OSError("Hardware cache directory is not private")
+        return cache_fd
+    except OSError:
+        os.close(cache_fd)
+        raise
 
+
+def read_static_cache(cache_fd):
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        fd = os.open(CACHE_FILE, flags, dir_fd=cache_fd)
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(f.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or info.st_size > MAX_CACHE_BYTES):
+                return None
+            payload = f.read(MAX_CACHE_BYTES + 1)
+        if len(payload) > MAX_CACHE_BYTES:
+            return None
+        cached = json.loads(payload)
+        if not isinstance(cached, dict):
+            return None
+        age = time.time() - cached.get("_cache_time", 0)
+        if 0 <= age < 86400:
+            return cached
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        pass
+    return None
+
+
+def write_static_cache(cache_fd, data):
+    payload = json.dumps(data).encode("utf-8")
+    if len(payload) > MAX_CACHE_BYTES:
+        return
+    temp_name = f".static-{os.urandom(8).hex()}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(temp_name, flags, 0o600, dir_fd=cache_fd)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+        os.replace(temp_name, CACHE_FILE, src_dir_fd=cache_fd, dst_dir_fd=cache_fd)
+    except BaseException:
+        os.unlink(temp_name, dir_fd=cache_fd)
+        raise
+
+
+def get_static_hardware():
+    try:
+        cache_fd = open_cache_dir()
+    except OSError:
+        return collect_static_hardware()
+    try:
+        cached = read_static_cache(cache_fd)
+        if cached is not None:
+            return cached
+        data = collect_static_hardware()
+        try:
+            write_static_cache(cache_fd, data)
+        except OSError:
+            pass
+        return data
+    finally:
+        os.close(cache_fd)
+
+
+def collect_static_hardware():
     # 1. DMI Info
     dmi_dir = "/sys/class/dmi/id"
     fields = {
@@ -289,7 +369,7 @@ def get_static_hardware():
     except Exception:
         pass
 
-    res = {
+    return {
         "_cache_time": time.time(),
         "dmi": dmi,
         "cpu_static": cpu_static,
@@ -304,14 +384,6 @@ def get_static_hardware():
             "audio": audio
         }
     }
-
-    try:
-        with open(CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(res, f)
-    except Exception:
-        pass
-
-    return res
 
 def get_dynamic_stats(static_data):
     # 1. OS & Uptime
